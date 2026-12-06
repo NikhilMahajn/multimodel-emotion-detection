@@ -3,6 +3,7 @@ transformers
 fastapi
 uvicorn[standard]
 pydantic>=2
+python-multipart
 pandas
 scikit-learn
 tqdm
