@@ -104,7 +104,7 @@ dmypy.json
 *.npy
 *.tar.gz
 checkpoints/
-models/
+/models/
 saved_models/
 runs/
 wandb/

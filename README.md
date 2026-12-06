@@ -1,6 +1,19 @@
 # Multimodal Emotion Detection for Mental Health
 
-## Text pipeline (current stage)
+A research prototype that predicts seven emotions (`neutral`, `joy`, `sadness`, `anger`,
+`surprise`, `fear`, `disgust`) from text and voice. The label space and inference interfaces are
+shared across modalities so a fusion model can be added next.
+
+## Modalities
+
+| Modality | Status | Endpoint | Default model |
+|---|---|---|---|
+| Text | implemented | `POST /text/predict` | fine-tuned RoBERTa (`experiments/text/best.pt`) or Hugging Face fallback |
+| Voice | implemented | `POST /audio/predict` | fine-tuned Wav2Vec2 (`experiments/audio/best.pt`) or Hugging Face fallback |
+| Image | planned | — | — |
+| Fusion | planned | — | late fusion over calibrated probabilities / embeddings |
+
+## Text pipeline
 
 | Piece | Location |
 |---|---|
@@ -126,17 +139,189 @@ pip install -r backend/requirements-dev.txt
 python -m pytest backend/tests -q
 ```
 
-### Notes for fusion
+## Voice pipeline
 
-`TextEmotionPredictor.predict_proba(..., return_embedding=True)` returns the 256-d projected
-embedding from a fine-tuned checkpoint. The pretrained fallback returns a 768-d encoder state, so
-check `model-info` before wiring fusion. All modality models must share the label order `EMOTIONS`
-from `text_model.py`.
+| Piece | Location |
+|---|---|
+| Model, decoding, calibration, inference | `backend/models/audio_model.py` |
+| MELD audio loading (ID -> `.mp4` clips) | `backend/services/meld_audio_data.py` |
+| Manifest loading, waveform cache, batching, augmentation | `backend/services/audio_data.py` |
+| Shared model loader / environment defaults | `backend/services/audio_service.py` |
+| Training (canonical) | `backend/training/train_audio.py` |
+| Evaluation | `backend/training/evaluate_audio.py` |
+| Shared metrics | `backend/training/metrics.py` |
+| API | `backend/api/audio_routes.py` (`POST /audio/predict`, `GET /audio/model-info`) |
+| Tests | `backend/tests/test_audio_api.py`, `backend/tests/test_audio_model_utils.py` |
 
-### Caveat
+### What it does and why
 
-MELD is scripted TV dialogue (*Friends*), not clinical data. Predicted emotions and risk signals are
-not a diagnosis or a clinical risk assessment. The safety layer is an English-only lexicon with
-known false positives/negatives; it must be reviewed and validated by qualified clinicians, and
-deployed with a human escalation protocol, before any mental-health use. Validate on data from your
-target population and monitor per-class recall rather than accuracy.
+- **Wav2Vec2 voice classifier trained on MELD clips.** A Wav2Vec2/HuBERT encoder is followed by
+  mean/attention/max pooling, a 256-d projection and a seven-emotion classifier. The 256-d
+  projection is the intended fusion embedding.
+- **ffmpeg decoding, no librosa/torchaudio.** Paths and uploaded bytes are converted to 16 kHz mono
+  float32 with the system `ffmpeg` binary. MELD `.mp4`, browser `.webm`/`.ogg`, WAV, MP3 and M4A
+  all work. Only the first `AUDIO_MAX_SECONDS` seconds are scored (10 by default).
+- **No-training fallback.** If `experiments/audio/best.pt` is absent, the API loads
+  `Dpngtm/wav2vec2-emotion-recognition` and maps its labels onto the shared seven labels. This lets
+  you exercise the endpoint without training anything first.
+- **Macro-F1 selection, focal loss and class weights.** MELD is neutral-heavy and acted; selecting
+  and reporting macro-F1 keeps sadness/fear/disgust visible.
+- **Calibration on dev.** Temperature scaling and optional class-prior correction are stored in the
+  checkpoint, so confidence and `is_uncertain` mean the same thing as in the text pipeline.
+- **Light augmentation and waveform caching.** Training can add random gain/noise, and
+  `--cache-dir` stores decoded 16 kHz waveforms as float16 `.npy` files so MELD is not re-decoded
+  with ffmpeg every epoch.
+- **MELD audio layout handling.** The loader resolves `train/train_splits`,
+  `dev/dev_splits_complete` and `test/output_repeated_splits_test`, and skips missing clips with a
+  warning instead of crashing.
+
+### Run the voice API
+
+```bash
+# system dependency (required for decoding)
+sudo apt install ffmpeg      # Debian/Ubuntu
+# macOS: brew install ffmpeg
+
+pip install -r backend/requirements.txt
+# uses experiments/audio/best.pt if present, otherwise the pretrained HF fallback
+uvicorn backend.main:app --reload
+```
+
+```bash
+curl -X POST localhost:8000/audio/predict -F "file=@clip.wav"
+curl -X POST localhost:8000/audio/predict -F "file=@voice-note.webm"
+curl -X POST localhost:8000/audio/predict -F "file=@datasets/MELD.Raw/dev/dev_splits_complete/dia0_utt0.mp4"
+```
+
+The response keeps the same core fields as the text endpoint (`label`, `confidence`,
+`probabilities`, `top_k`, `sentiment`, `uncertainty`, `is_uncertain`, `calibrated`) and adds:
+
+- `audio`: used `duration_seconds`, `sample_rate`, `max_seconds`, original `filename`,
+  `content_type` and upload `bytes`
+- `distress_index`: heuristic summary of sadness/fear/anger/disgust from the voice probabilities
+- `model` and `disclaimer`
+
+`GET /audio/model-info` reports the active backend, labels, device, sample rate, maximum duration,
+embedding dimension, calibration and (for the fallback) the source-to-shared label mapping.
+
+Environment overrides: `AUDIO_MODEL_PATH`, `AUDIO_PRETRAINED_MODEL`, `AUDIO_DEVICE`,
+`AUDIO_TEMPERATURE` and `AUDIO_MAX_SECONDS`. The pretrained fallback needs a model download on the
+first request; the fine-tuned checkpoint is loaded locally.
+
+Fallback label mapping:
+
+| Model label | Shared label |
+|---|---|
+| `angry` | `anger` |
+| `calm` | `neutral` |
+| `disgust` | `disgust` |
+| `fearful` | `fear` |
+| `happy` | `joy` |
+| `sad` | `sadness` |
+| `surprised` | `surprise` |
+
+### Train the voice model
+
+MELD audio is expected under `datasets/MELD.Raw` (the `.mp4` clips plus the CSV files).
+
+```bash
+# GPU strongly recommended; CPU works but is slow
+python backend/training/train_audio.py --dataset meld --epochs 5 --batch-size 8 \
+  --cache-dir experiments/audio/cache --num-workers 4
+```
+
+Outputs `experiments/audio/best.pt` and `experiments/audio/metrics.json`. Useful flags:
+`--model`, `--pooling mean|attention|max`, `--max-seconds`, `--freeze-feature-extractor` /
+`--no-freeze-feature-extractor`, `--augment`, `--balanced-sampler`, `--focal-gamma`,
+`--class-weighting sqrt|inv|none`, `--select-metric`, `--patience`, `--no-calibrate`,
+`--limit-train` / `--limit-dev` / `--limit-test` (smoke tests).
+
+Adapt to a counselling/support voice dataset with a manifest CSV:
+
+```bash
+python backend/training/train_audio.py --dataset manifest \
+  --train-csv data/train.csv --dev-csv data/dev.csv --test-csv data/test.csv \
+  --audio-col path --label-col emotion --audio-root data/audio \
+  --output experiments/audio-mh
+```
+
+The manifest needs an audio column (default `audio`) and a label column (default `label`). Relative
+paths are resolved against the CSV directory or `--audio-root`. Optional `text`/`context` columns
+are preserved in the samples for a future fusion model. Labels are normalised through the shared
+aliases (`happy` -> `joy`, `anxious` -> `fear`, `calm` -> `neutral`, ...); `--label-map` accepts a
+JSON mapping for dataset-specific names.
+
+### Evaluate the voice model
+
+```bash
+python backend/training/evaluate_audio.py --checkpoint experiments/audio/best.pt
+python backend/training/evaluate_audio.py --split dev --limit 200 --errors 10
+python backend/training/evaluate_audio.py            # pretrained fallback baseline
+python backend/training/evaluate_audio.py --manifest data/test.csv \
+  --audio-col path --label-col emotion --audio-root data/audio
+```
+
+Reports macro-F1, weighted-F1, accuracy, top-2 accuracy, ECE, per-class metrics and a confusion
+matrix; `--errors N` prints misclassified minority-class clips for error analysis.
+
+### Tests
+
+```bash
+pip install -r backend/requirements-dev.txt
+python -m pytest backend/tests -q
+```
+
+The audio unit tests decode a generated WAV with ffmpeg (skipped automatically if ffmpeg is not
+installed) and use fake predictors for the API contract tests, so no model download is needed.
+
+## Fusion roadmap
+
+All modality models share the label order `EMOTIONS` from `backend/models/text_model.py`. Use
+`predict_proba(..., return_embedding=True)` when you need feature vectors:
+
+| Modality | Fine-tuned embedding | Pretrained fallback embedding |
+|---|---|---|
+| Text | 256-d projection | 768-d encoder state |
+| Voice | 256-d projection | 768-d pooled encoder state |
+
+Check `GET /text/model-info` and `GET /audio/model-info` before wiring fusion; the dimension and
+backend differ between checkpoint and fallback. Once the image pipeline is added, the recommended
+progression is:
+
+1. **Late fusion of calibrated probabilities.** Average the seven-class probability vectors with
+   per-modality weights tuned on the dev split. This is robust when one modality is missing or
+   noisy, and it does not require retraining the modality models.
+2. **Confidence-aware fusion.** Down-weight a modality when `uncertainty.normalized_entropy` is high
+   or the clip is too short/silent.
+3. **Feature fusion.** Concatenate the 256-d embeddings (text + voice + image) and train a small
+   MLP or logistic-regression head on dev/train data. Keep late fusion as a baseline.
+
+Example late fusion:
+
+```python
+import numpy as np
+from backend.models.text_model import EMOTIONS
+
+text_probs = np.array([...])   # 7 values from /text/predict
+voice_probs = np.array([...])  # 7 values from /audio/predict
+fused = 0.6 * text_probs + 0.4 * voice_probs
+fused = fused / fused.sum()
+emotion = EMOTIONS[int(fused.argmax())]
+```
+
+Do not average raw logits across models with different calibration, and evaluate fusion on held-out
+data with per-class recall and ECE, not just accuracy. A future `POST /fusion/predict` can accept
+text + audio (+ image) together, or call the existing modality endpoints and combine their
+responses; keep the response shape shared so the frontend does not need modality-specific handling.
+
+## Caveat
+
+MELD is scripted TV dialogue (*Friends*), not clinical data. The pretrained voice fallback was
+trained on acted English speech corpora (RAVDESS/CREMA-D/SAVEE/TESS style), so microphone quality,
+accent, speaking style, background noise and domain shift all affect it. Voice emotion is not a
+measurement of a person's mental state, and the voice endpoint performs no clinical risk assessment
+on its own. Predicted emotions and risk signals are not a diagnosis or a clinical risk assessment.
+The text safety layer is an English-only lexicon with known false positives/negatives; it must be
+reviewed and validated by qualified clinicians, and deployed with a human escalation protocol,
+before any mental-health use. Validate every modality and the fusion model on data from your target
+population and monitor per-class recall rather than accuracy.

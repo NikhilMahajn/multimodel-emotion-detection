@@ -23,55 +23,12 @@ PROJECT_ROOT = next(p for p in [Path(__file__).resolve().parent, *Path(__file__)
                     if (p / "backend").is_dir())
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from sklearn.metrics import (classification_report, confusion_matrix, f1_score,
-                             precision_recall_fscore_support)
 from tqdm import tqdm
 
 from backend.models.text_model import (EMOTIONS, PRETRAINED_DEFAULT,
                                        PretrainedTextPredictor, TextEmotionPredictor)
 from backend.services.meld_text_data import load_meld_text
-
-
-def expected_calibration_error(probs: np.ndarray, labels: np.ndarray,
-                               n_bins: int = 15) -> float:
-    confidence = probs.max(axis=1)
-    correct = probs.argmax(axis=1) == labels
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    for i, (low, high) in enumerate(zip(edges[:-1], edges[1:])):
-        mask = ((confidence >= low) & (confidence <= high)) if i == n_bins - 1 \
-            else ((confidence >= low) & (confidence < high))
-        if mask.any():
-            ece += mask.mean() * abs(correct[mask].mean() - confidence[mask].mean())
-    return float(ece)
-
-
-def evaluate_probs(probs: np.ndarray, labels: np.ndarray) -> dict:
-    pred = probs.argmax(axis=1)
-    precision, recall, f1, support = precision_recall_fscore_support(
-        labels, pred, labels=list(range(len(EMOTIONS))), zero_division=0
-    )
-    top2 = np.argsort(-probs, axis=1)[:, :2]
-    return {
-        "macro_f1": round(float(f1_score(labels, pred, average="macro", zero_division=0)), 4),
-        "weighted_f1": round(float(f1_score(labels, pred, average="weighted", zero_division=0)), 4),
-        "accuracy": round(float((pred == labels).mean()), 4),
-        "top2_accuracy": round(float(np.mean([y in row for y, row in zip(labels, top2)])), 4),
-        "ece": round(expected_calibration_error(probs, labels), 4),
-        "per_class": {
-            emotion: {
-                "precision": round(float(precision[i]), 4),
-                "recall": round(float(recall[i]), 4),
-                "f1": round(float(f1[i]), 4),
-                "support": int(support[i]),
-            }
-            for i, emotion in enumerate(EMOTIONS)
-        },
-        "confusion_matrix": confusion_matrix(
-            labels, pred, labels=list(range(len(EMOTIONS)))
-        ).tolist(),
-        "predictions": pred.tolist(),
-    }
+from backend.training.metrics import evaluate_probs, expected_calibration_error, print_evaluation
 
 
 def main(argv=None) -> dict:
@@ -112,16 +69,12 @@ def main(argv=None) -> dict:
     probs = np.concatenate(probs, axis=0) if probs else np.zeros((0, len(EMOTIONS)))
 
     metrics = evaluate_probs(probs, labels)
-    pred = np.asarray(metrics.pop("predictions"))
+    pred = np.asarray(metrics["predictions"])
     print(f"\n{args.split}  samples={len(samples)}  "
           f"macro-F1={metrics['macro_f1']:.4f}  weighted-F1={metrics['weighted_f1']:.4f}  "
           f"accuracy={metrics['accuracy']:.4f}  ECE={metrics['ece']:.4f}")
-    print(classification_report(labels, pred, labels=list(range(len(EMOTIONS))),
-                                target_names=EMOTIONS, digits=3, zero_division=0))
-    print("confusion matrix (rows=gold, cols=pred):")
-    print("            " + " ".join(f"{e[:7]:>7}" for e in EMOTIONS))
-    for emotion, row in zip(EMOTIONS, metrics["confusion_matrix"]):
-        print(f"{emotion[:11]:>11} " + " ".join(f"{v:7d}" for v in row))
+    print_evaluation(labels, metrics)
+    metrics.pop("predictions")
 
     if args.errors:
         # Error analysis matters most for the minority, mental-health-relevant classes.
