@@ -185,3 +185,4 @@ standalone/
 /datasets/*
 !/datasets/README.md
 !/datasets/.gitkeep
+tests
